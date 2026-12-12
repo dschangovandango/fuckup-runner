@@ -36,6 +36,11 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
+    # A container job runs `run:` steps with sh (dash) unless told otherwise;
+    # the steps use bash features (pipefail).
+    defaults:
+      run:
+        shell: bash
     env:
       API: ${{ inputs.api_url }}
       JOB_ID: ${{ inputs.job_id }}
