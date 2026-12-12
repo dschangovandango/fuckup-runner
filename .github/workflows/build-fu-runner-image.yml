@@ -1,0 +1,52 @@
+name: build-fu-runner-image
+
+# The rewrite's runner image, apart from the legacy system's: its own
+# Dockerfile path (fu-runner-image/) and image name (fu-runner), so a build
+# never changes anything the legacy runner-audit.yml uses.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: fu-runner-image/Dockerfile
+          push: true
+          # Jobs pin FU_RUNNER_IMAGE to the sha tag (or its digest), so a
+          # rebuild never changes an image a running job was promised.
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/fu-runner:latest
+            ghcr.io/${{ github.repository_owner }}/fu-runner:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=FUCKUP rewrite runner image

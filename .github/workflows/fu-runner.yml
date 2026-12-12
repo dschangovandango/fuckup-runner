@@ -1,0 +1,93 @@
+name: fu-runner
+
+# One runner job of the rewritten control plane. Dispatched by
+# apps/runs/backends/github.py with the job id, the runner API URL and the
+# prebuilt image (FU_RUNNER_IMAGE, pin a sha tag or digest).
+#
+# The job runs inside the prebuilt toolchain image as a container job:
+# Docker's default unprivileged capabilities, no `--privileged`, no per-job
+# image build. The guest code (agent/ + contracts/) is private and is fetched
+# with the job token; this public repository holds only this file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: RunnerJob UUID
+        required: true
+      api_url:
+        description: Runner API base, https://<host>/api/v2/runner
+        required: true
+      image:
+        description: Prebuilt runner image (sha tag or digest)
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+  packages: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    container:
+      image: ${{ inputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      API: ${{ inputs.api_url }}
+      JOB_ID: ${{ inputs.job_id }}
+    steps:
+      - name: Exchange OIDC token for the job token
+        id: auth
+        run: |
+          set -euo pipefail
+          OIDC="$(curl -fsS --retry 8 --retry-all-errors --retry-max-time 600 \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fuckup-runner" | jq -r .value)"
+          echo "::add-mask::$OIDC"
+          BODY="$(jq -n --arg j "$JOB_ID" --arg t "$OIDC" '{job_id: $j, oidc_token: $t}')"
+          # No --retry-all-errors here: a refused exchange (401/404/409) is final.
+          TOKEN="$(curl -fsS --retry 8 --retry-max-time 600 -X POST "${API%/}/exchange" \
+            -H "Content-Type: application/json" --data "$BODY" | jq -r .job_token)"
+          test -n "$TOKEN" && test "$TOKEN" != null
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the guest code
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /opt/fu
+          curl -fsS --retry 8 --retry-all-errors --retry-max-time 600 \
+            -H "Authorization: Bearer $TOKEN" "${API%/}/bundle" -o /tmp/fu-bundle.tar.gz
+          tar -xzf /tmp/fu-bundle.tar.gz -C /opt/fu
+
+      - name: Run the job
+        working-directory: /opt/fu
+        env:
+          RUNNER_API: ${{ inputs.api_url }}
+          RUNNER_JOB_TOKEN: ${{ steps.auth.outputs.token }}
+          PYTHONPATH: /opt/fu
+          # RPC and explorer keys may be passed in; provider LLM keys never
+          # are (the LLM goes through the host proxy).
+          ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
+          ALCHEMY_ETH_MAINNET: ${{ secrets.ALCHEMY_ETH_MAINNET }}
+        run: python3 -m agent.bootstrap
+
+      - name: Report a failure the guest could not report
+        if: failure() && steps.auth.outputs.token != ''
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The guest reports its own failures; this covers a step that died
+          # before or around it. A job already failed answers 200, a finished
+          # one 409, so this never overwrites the guest's report.
+          BODY="$(jq -n --arg e "workflow step failed, see $RUN_URL" '{error: $e}')"
+          curl -sS --retry 5 --retry-all-errors -X POST "${API%/}/fail" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            --data "$BODY" || echo "fu-runner: failure report not delivered"
