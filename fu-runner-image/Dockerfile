@@ -64,14 +64,15 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
     solc-select install 0.8.28 && solc-select use 0.8.28 && \
     solc --version && slither --version
 
-# EVM fuzzers used by the audit toolset.
+# EVM fuzzers used by the audit toolset, pinned: their "latest" asset names
+# change between releases.
 RUN mkdir -p /opt/fuzz /usr/local/bin && \
-    curl -fsSL -o /tmp/echidna.zip \
-      https://github.com/crytic/echidna/releases/latest/download/echidna-x86_64-linux.zip && \
-    unzip -o /tmp/echidna.zip echidna -d /opt/fuzz >/dev/null && \
+    curl -fsSL -o /tmp/echidna.tar.gz \
+      https://github.com/crytic/echidna/releases/download/v2.4.0/echidna-2.4.0-x86_64-linux.tar.gz && \
+    tar -xzf /tmp/echidna.tar.gz -C /opt/fuzz && \
     chmod +x /opt/fuzz/echidna && ln -sf /opt/fuzz/echidna /usr/local/bin/echidna && \
     curl -fsSL -o /tmp/medusa.tar.gz \
-      https://github.com/crytic/medusa/releases/latest/download/medusa-linux-x86_64.tar.gz && \
+      https://github.com/crytic/medusa/releases/download/v1.5.1/medusa-linux-x64.tar.gz && \
     tar -xzf /tmp/medusa.tar.gz -C /opt/fuzz && \
     chmod +x /opt/fuzz/medusa && ln -sf /opt/fuzz/medusa /usr/local/bin/medusa && \
     echidna --version && medusa --version
@@ -87,39 +88,37 @@ RUN curl --proto '=https' --tlsv1.2 -sSf \
     tar -xzf /tmp/clarinet.tar.gz -C /usr/local/bin && \
     chmod +x /usr/local/bin/clarinet && clarinet --version
 
-# Aptos CLI (latest release asset).
+# Aptos CLI, iota, gaiad and wasmd, pinned to releases that ship Linux
+# binaries: their "latest" releases have moved (aptos-core's latest is a node
+# release, iota ships .tgz, wasmd's latest has no binaries).
 RUN set -eux; \
-    url="$(curl -fsSL https://api.github.com/repos/aptos-labs/aptos-core/releases/latest \
-      | jq -r '[.assets[] | select(.name | test("aptos-cli.*(Ubuntu|ubuntu).*x86_64.*zip$"))][0].browser_download_url')"; \
-    test -n "$url"; \
-    curl -fsSL "$url" -o /tmp/aptos.zip; \
+    curl -fsSL -o /tmp/aptos.zip \
+      https://github.com/aptos-labs/aptos-core/releases/download/aptos-cli-v9.6.0/aptos-cli-9.6.0-Ubuntu-24.04-x86_64.zip; \
     unzip -q /tmp/aptos.zip -d /usr/local/bin; \
     chmod +x /usr/local/bin/aptos; \
     /usr/local/bin/aptos --version
 
-# Iota CLI (latest release asset).
 RUN set -eux; \
-    url="$(curl -fsSL https://api.github.com/repos/iotaledger/iota/releases/latest \
-      | jq -r '[.assets[] | select(.name | test(".*(ubuntu|linux).*x86_64.*tar.gz$"))][0].browser_download_url')"; \
-    test -n "$url"; \
-    curl -fsSL "$url" -o /tmp/iota.tar.gz; \
-    tar -xzf /tmp/iota.tar.gz -C /usr/local/bin --strip-components=1; \
-    chmod +x /usr/local/bin/iota; \
-    /usr/local/bin/iota --version
+    mkdir -p /tmp/iota; \
+    curl -fsSL -o /tmp/iota.tgz \
+      https://github.com/iotaledger/iota/releases/download/v1.37.0/iota-v1.37.0-linux-x86_64.tgz; \
+    tar -xzf /tmp/iota.tgz -C /tmp/iota; \
+    install -m 755 "$(find /tmp/iota -type f -name iota | head -1)" /usr/local/bin/iota; \
+    rm -rf /tmp/iota /tmp/iota.tgz; \
+    iota --version
 
-# Cosmos: gaiad + wasmd (latest release assets).
 RUN set -eux; \
-    url="$(curl -fsSL https://api.github.com/repos/cosmos/gaia/releases/latest \
-      | jq -r '[.assets[] | select(.name | test("gaiad.*linux-amd64$"))][0].browser_download_url')"; \
-    test -n "$url"; \
-    curl -fsSL "$url" -o /usr/local/bin/gaiad; \
+    curl -fsSL -o /usr/local/bin/gaiad \
+      https://github.com/cosmos/gaia/releases/download/v29.2.1/gaiad-v29.2.1-linux-amd64; \
     chmod +x /usr/local/bin/gaiad; \
-    url="$(curl -fsSL https://api.github.com/repos/CosmWasm/wasmd/releases/latest \
-      | jq -r '[.assets[] | select(.name | test("wasmd.*(Linux|linux).*x86_64.*tar.gz$"))][0].browser_download_url')"; \
-    test -n "$url"; \
-    curl -fsSL "$url" -o /tmp/wasmd.tar.gz; \
-    tar -xzf /tmp/wasmd.tar.gz -C /usr/local/bin wasmd; \
-    chmod +x /usr/local/bin/wasmd; \
+    mkdir -p /tmp/wasmd; \
+    curl -fsSL -o /tmp/wasmd.tar.gz \
+      https://github.com/CosmWasm/wasmd/releases/download/v0.51.0/wasmd-v0.51.0-linux-amd64.tar.gz; \
+    tar -xzf /tmp/wasmd.tar.gz -C /tmp/wasmd; \
+    install -m 755 "$(find /tmp/wasmd -type f -name wasmd | head -1)" /usr/local/bin/wasmd; \
+    find /tmp/wasmd -name 'libwasmvm*.so' -exec install -m 644 {} /usr/local/lib/ \; ; \
+    ldconfig; \
+    rm -rf /tmp/wasmd /tmp/wasmd.tar.gz; \
     gaiad version --long | head -1; wasmd version
 
 # Solana / Agave toolchain (solana, cargo-build-sbf, solana-test-validator).
