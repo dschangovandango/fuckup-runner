@@ -38,6 +38,17 @@ RUN curl -fsSL https://foundry.paradigm.xyz | bash && \
     /root/.foundry/bin/foundryup && \
     /root/.foundry/bin/forge --version
 
+# Heimdall (Jon-Becker/heimdall-rs): decompile the deployed runtime bytecode
+# of an UNVERIFIED address into readable Solidity + a recovered ABI, so the
+# campaign prepare ledger and the auditor have a real surface instead of a
+# bare bytecode address. Installed via bifrost (prebuilt binary; the Rust
+# toolchain above is bifrost's build fallback when no prebuilt matches).
+RUN PATH="/root/.cargo/bin:$PATH" && \
+    curl -L https://raw.githubusercontent.com/Jon-Becker/heimdall-rs/main/bifrost/install | bash && \
+    PATH="/root/.cargo/bin:$PATH" /root/.bifrost/bin/bifrost && \
+    ln -sf /root/.bifrost/bin/heimdall /usr/local/bin/heimdall && \
+    heimdall --version
+
 # Sui / Move.
 RUN curl -fsSL https://raw.githubusercontent.com/MystenLabs/suiup/main/install.sh | bash && \
     for i in 1 2 3; do \
@@ -55,7 +66,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
 # Python audit stack: runner client, EVM tooling, fuzzers, Vyper, Halmos.
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
     requests python-json-logger \
-    web3 eth-utils eth-abi eth-account eth-typing \
+    web3 eth-utils eth-abi eth-account eth-typing evmole \
     py-solc-x solc-select slither-analyzer crytic-compile \
     vyper halmos \
     beautifulsoup4 lxml html5lib numpy scipy \
