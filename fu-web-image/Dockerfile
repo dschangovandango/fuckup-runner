@@ -33,7 +33,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
       playwright==1.49.0 && \
     python3 -m playwright install --with-deps chromium && \
-    python3 -c "import playwright; print('playwright', playwright.__version__)"
+    python3 -m playwright --version
 
 # mitmproxy: the recording + rate-limiting proxy. Runs as `mitmdump` with the
 # run's addon (scope + rate limit + identification header + flow store).
