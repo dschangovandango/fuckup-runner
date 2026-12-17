@@ -23,9 +23,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
-COPY requirements-gh.txt /workspace/requirements-gh.txt
+# Agent runtime deps, inline (matches fu-runner-image; no requirements file in
+# the repo). Web/mobile-specific deps (playwright, mitmproxy) install below.
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
-    -r /workspace/requirements-gh.txt
+    pydantic==2.13.4 httpx==0.28.1 openai==2.44.0 \
+    requests python-json-logger
 
 # Playwright + Chromium (headless by default; Xvfb provides a display for headful runs). --with-deps pulls the system libraries Chromium needs.
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
