@@ -12,7 +12,7 @@ ENV PATH=/root/.foundry/bin:/root/.local/bin:/usr/local/go/bin:/usr/local/bin:$P
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git jq unzip xz-utils tar gnupg lsb-release \
-    build-essential cmake ninja-build pkg-config clang llvm libclang-dev \
+    build-essential cmake ninja-build pkg-config libdbus-1-dev clang llvm libclang-dev \
     libssl-dev libffi-dev libgmp-dev libxml2-dev libxslt1-dev libpq-dev \
     python3 python3-pip python3-venv python3-dev \
     golang-go \
@@ -135,6 +135,21 @@ RUN set -eux; \
 # Solana / Agave toolchain (solana, cargo-build-sbf, solana-test-validator).
 RUN sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)" && \
     /root/.local/share/solana/install/active_release/bin/solana --version
+
+# Motoko (Internet Computer): the moc compiler (prebuilt) to compile/type-check
+# .mo sources, and dfx (best-effort) for canister project builds. Building moc
+# from source needs OCaml+dune+nix and is out of scope.
+RUN set -eux; \
+    url=$(curl -fsSL https://api.github.com/repos/dfinity/motoko/releases/latest \
+          | grep -oE 'https://[^"]*motoko-Linux-x86_64-[^"]*\.tar\.gz' | head -1); \
+    (curl -fsSL -o /tmp/moc.tar.gz "$url" \
+       && tar -xzf /tmp/moc.tar.gz -C /usr/local/bin \
+       && chmod +x /usr/local/bin/moc && moc --version) || echo "moc unavailable"; \
+    rm -f /tmp/moc.tar.gz; \
+    (DFXVM_INIT_YES=1 sh -ci "$(curl -fsSL https://internetcomputer.org/install.sh)" \
+       && for d in /root/.local/bin/dfx /root/.local/share/dfx/bin/dfx; do \
+            [ -x "$d" ] && ln -sf "$d" /usr/local/bin/dfx; done \
+       && dfx --version) || echo "dfx unavailable (moc still present)"
 
 # Staging directories used by the runner entrypoint.
 RUN mkdir -p /workspace /tests/run /opt/runner
