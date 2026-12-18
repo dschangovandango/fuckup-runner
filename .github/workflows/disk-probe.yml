@@ -1,0 +1,58 @@
+name: disk-probe
+
+# One-off diagnostic: print the GH-hosted runner's real disk layout, both on
+# the host and inside the fu-runner container (with /mnt bind-mounted like the
+# real job). Dispatched manually; safe to delete afterwards.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Host disk layout
+        run: |
+          set -uo pipefail
+          echo "===== HOST (no container) ====="
+          echo "--- df -h (all) ---"; df -h || true
+          echo "--- df -h / /mnt /var/lib/docker ---"; df -h / /mnt /var/lib/docker 2>/dev/null || true
+          echo "--- lsblk ---"; lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || true
+          echo "--- mount (/, /mnt, docker) ---"; mount | grep -E " / | /mnt | docker" || true
+          echo "--- free -h ---"; free -h || true
+          echo "--- nproc ---"; nproc || true
+          echo "--- reclaimable preinstalled tool dirs (du) ---"
+          sudo du -sh /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
+
+  container:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/dschangovandango/fu-runner:1fccc68af3fc1a2a501da5e0180d3340937a4aa7
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      volumes:
+        - /mnt:/mnt
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Container disk layout
+        run: |
+          set -uo pipefail
+          echo "===== CONTAINER (fu-runner image, /mnt bind-mounted) ====="
+          echo "--- df -h (all) ---"; df -h || true
+          echo "--- df -h / /mnt /tmp ---"; df -h / /mnt /tmp 2>/dev/null || true
+          echo "--- mount (/, /mnt) ---"; mount | grep -E " / | /mnt " || true
+          echo "--- /mnt writable + is it a separate fs from / ? ---"
+          mkdir -p /mnt/probe && dd if=/dev/zero of=/mnt/probe/f bs=1M count=200 2>&1 | tail -1 && df -h /mnt && rm -rf /mnt/probe || echo "MNT WRITE FAILED"
+          echo "--- image toolchain footprint (on /) ---"
+          du -sh /root/.rustup /root/.cargo /opt/fu 2>/dev/null || true
+          echo "--- final df / and /mnt ---"; df -h / /mnt 2>/dev/null || true
