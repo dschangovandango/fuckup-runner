@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           echo "=== df -h (before) ==="
           df -h || true
-          mkdir -p /mnt/fu-work /mnt/.cargo /mnt/tmp
+          mkdir -p /mnt/fu-work /mnt/.cargo /mnt/tmp /mnt/fu-work/cargo-target
           echo "=== /mnt free ==="
           df -h /mnt || true
 
@@ -101,6 +101,10 @@ jobs:
           RUNNER_WORK_DIR: /mnt/fu-work
           CARGO_HOME: /mnt/.cargo
           TMPDIR: /mnt/tmp
+          # One shared cargo target dir OUTSIDE the per-explorer overlays, so
+          # build output is written once (deduped across repos + explorers)
+          # instead of once per overlay copy. The dominant disk consumer.
+          CARGO_TARGET_DIR: /mnt/fu-work/cargo-target
           # RPC and explorer keys may be passed in; provider LLM keys never
           # are (the LLM goes through the host proxy).
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
