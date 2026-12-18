@@ -1,9 +1,5 @@
 name: disk-probe
 
-# One-off diagnostic: validate the reflink-loop COW work dir chain end to end
-# (apt xfsprogs -> sparse XFS reflink image -> loop mount -> cp --reflink COW).
-# Manual dispatch; delete after.
-
 on:
   workflow_dispatch: {}
 
@@ -24,32 +20,33 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: reflink-loop chain
+      - name: reflink-loop + tuned-overlay
         run: |
           set -uo pipefail
-          echo "===== base distro ====="
-          cat /etc/os-release 2>/dev/null | grep -E "^ID=|^VERSION_ID=" || true
-          command -v apt-get && echo "apt-get present" || echo "apt-get MISSING"
-          echo "===== install xfsprogs ====="
-          (apt-get update -qq && apt-get install -y -qq xfsprogs) >/tmp/apt.log 2>&1 && echo "APT OK" || { echo "APT FAILED"; tail -5 /tmp/apt.log; }
-          command -v mkfs.xfs && echo "mkfs.xfs PRESENT" || { echo "mkfs.xfs STILL MISSING"; exit 0; }
-          echo "===== create sparse XFS reflink image + loop mount ====="
+          (apt-get update -qq && apt-get install -y -qq xfsprogs) >/dev/null 2>&1 && echo "xfsprogs OK" || echo "apt FAILED"
           truncate -s 80G /fu.img
-          mkfs.xfs -m reflink=1 -q /fu.img 2>&1 | tail -2 || echo "mkfs failed"
+          mkfs.xfs -m reflink=1 -q /fu.img 2>&1 | tail -1 || true
+          echo "===== loop plumbing ====="
+          mknod /dev/loop-control c 10 237 2>/dev/null || true
+          for i in 0 1 2 3 4 5 6 7; do mknod /dev/loop$i b 7 $i 2>/dev/null || true; done
+          ls -l /dev/loop-control /dev/loop0 2>&1 | head -3 || true
+          LD=$(losetup -f --show /fu.img 2>/tmp/ls.err) && echo "losetup -> $LD" || echo "losetup FAILED -> $(cat /tmp/ls.err)"
           mkdir -p /mnt/cow
-          if mount -o loop /fu.img /mnt/cow 2>/tmp/m.err; then echo "LOOP MOUNT OK"; else echo "LOOP MOUNT FAILED -> $(cat /tmp/m.err)"; exit 0; fi
-          mount | grep /mnt/cow || true
-          echo "===== reflink COW test (1 base + 3 clones of 500M) ====="
-          mkdir -p /mnt/cow/base
-          dd if=/dev/urandom of=/mnt/cow/base/big bs=1M count=500 status=none
-          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone1
-          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone2
-          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone3
-          echo "APPARENT (expect ~2.0G if full copies):"; du -sh --apparent-size /mnt/cow 2>/dev/null
-          echo "ACTUAL   (expect ~0.5G if reflink COW):"; du -sh /mnt/cow 2>/dev/null
-          echo "df:"; df -h /mnt/cow
-          echo "===== write into a clone (COW divergence) ====="
-          dd if=/dev/urandom of=/mnt/cow/clone1/big bs=1M count=100 conv=notrunc status=none
-          echo "ACTUAL after 100M divergent write (expect ~0.6G):"; du -sh /mnt/cow 2>/dev/null
-          umount /mnt/cow || true
+          if [ -n "${LD:-}" ] && mount "$LD" /mnt/cow 2>/tmp/m.err; then
+            echo "XFS REFLINK MOUNT OK via $LD"
+            mkdir -p /mnt/cow/base; dd if=/dev/urandom of=/mnt/cow/base/big bs=1M count=500 status=none
+            cp -a --reflink=auto /mnt/cow/base /mnt/cow/c1
+            cp -a --reflink=auto /mnt/cow/base /mnt/cow/c2
+            cp -a --reflink=auto /mnt/cow/base /mnt/cow/c3
+            echo "APPARENT (full would be ~2.0G):"; du -sh --apparent-size /mnt/cow 2>/dev/null
+            echo "ACTUAL   (COW would be ~0.5G):"; du -sh /mnt/cow 2>/dev/null
+            umount /mnt/cow || true
+          else echo "XFS MOUNT FAILED -> $(cat /tmp/m.err 2>/dev/null)"; fi
+          echo "===== fallback: tuned overlayfs (upper/work on tmpfs, userxattr) ====="
+          mkdir -p /ovl/low /ovl/mrg; echo base > /ovl/low/a
+          mkdir -p /ovl/t; mount -t tmpfs tmpfs /ovl/t 2>/dev/null || true
+          mkdir -p /ovl/t/up /ovl/t/work
+          if mount -t overlay overlay -o lowerdir=/ovl/low,upperdir=/ovl/t/up,workdir=/ovl/t/work,userxattr /ovl/mrg 2>/tmp/o.err; then
+            echo "TUNED OVERLAY OK"; cat /ovl/mrg/a; umount /ovl/mrg || true
+          else echo "TUNED OVERLAY FAILED -> $(cat /tmp/o.err)"; fi
           echo "===== done ====="
