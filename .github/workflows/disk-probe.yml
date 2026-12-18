@@ -1,8 +1,8 @@
 name: disk-probe
 
-# One-off diagnostic: print the GH-hosted runner's real disk layout, both on
-# the host and inside the fu-runner container (with /mnt bind-mounted like the
-# real job). Dispatched manually; safe to delete afterwards.
+# One-off diagnostic: what COW/mount capability does a GH-hosted container job
+# actually grant (with added caps), so we can give each explorer a real
+# copy-on-write overlay instead of a full cp. Manual dispatch; delete after.
 
 on:
   workflow_dispatch: {}
@@ -12,47 +12,59 @@ permissions:
   packages: read
 
 jobs:
-  host:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Host disk layout
-        run: |
-          set -uo pipefail
-          echo "===== HOST (no container) ====="
-          echo "--- df -h (all) ---"; df -h || true
-          echo "--- df -h / /mnt /var/lib/docker ---"; df -h / /mnt /var/lib/docker 2>/dev/null || true
-          echo "--- lsblk ---"; lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || true
-          echo "--- mount (/, /mnt, docker) ---"; mount | grep -E " / | /mnt | docker" || true
-          echo "--- free -h ---"; free -h || true
-          echo "--- nproc ---"; nproc || true
-          echo "--- reclaimable preinstalled tool dirs (du) ---"
-          sudo du -sh /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
-
-  container:
+  caps:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/dschangovandango/fu-runner:1fccc68af3fc1a2a501da5e0180d3340937a4aa7
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-      volumes:
-        - /mnt:/mnt
+      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --device /dev/fuse
     defaults:
       run:
         shell: bash
     steps:
-      - name: Container disk layout
+      - name: Capability + COW probe
         run: |
           set -uo pipefail
-          echo "===== CONTAINER (fu-runner image, /mnt bind-mounted) ====="
-          echo "--- df -h (all) ---"; df -h || true
-          echo "--- df -h / /mnt /tmp ---"; df -h / /mnt /tmp 2>/dev/null || true
-          echo "--- mount (/, /mnt) ---"; mount | grep -E " / | /mnt " || true
-          echo "--- /mnt writable + is it a separate fs from / ? ---"
-          mkdir -p /mnt/probe && dd if=/dev/zero of=/mnt/probe/f bs=1M count=200 2>&1 | tail -1 && df -h /mnt && rm -rf /mnt/probe || echo "MNT WRITE FAILED"
-          echo "--- image toolchain footprint (on /) ---"
-          du -sh /root/.rustup /root/.cargo /opt/fu 2>/dev/null || true
-          echo "--- final df / and /mnt ---"; df -h / /mnt 2>/dev/null || true
+          echo "===== identity / caps ====="
+          id || true
+          grep -E "CapEff|CapBnd" /proc/self/status || true
+          echo "capsh:"; capsh --print 2>/dev/null | grep -i sys_admin || echo "  (capsh unavailable or no sys_admin)"
+          echo "kernel: $(uname -r)"
+          echo "===== tools present ====="
+          for t in mkfs.xfs mkfs.btrfs fuse-overlayfs losetup mount mountpoint capsh; do
+            if command -v "$t" >/dev/null 2>&1; then echo "  $t OK ($(command -v $t))"; else echo "  $t MISSING"; fi
+          done
+          echo "===== TEST 1: native overlayfs mount (overlay-on-overlay) ====="
+          mkdir -p /tmp/ovl/low /tmp/ovl/up /tmp/ovl/work /tmp/ovl/mrg
+          echo base-content > /tmp/ovl/low/a
+          if mount -t overlay overlay -o lowerdir=/tmp/ovl/low,upperdir=/tmp/ovl/up,workdir=/tmp/ovl/work /tmp/ovl/mrg 2>/tmp/ovl.err; then
+            echo "OVERLAY MOUNT: OK"; cat /tmp/ovl/mrg/a; echo written-by-upper > /tmp/ovl/mrg/b; ls /tmp/ovl/up
+            umount /tmp/ovl/mrg || true
+          else echo "OVERLAY MOUNT: FAILED -> $(cat /tmp/ovl.err)"; fi
+          echo "===== TEST 2: loopback sparse image + XFS reflink ====="
+          truncate -s 2G /tmp/xfs.img
+          if command -v mkfs.xfs >/dev/null 2>&1; then
+            mkfs.xfs -m reflink=1 -q /tmp/xfs.img 2>&1 | tail -3 || echo "mkfs.xfs failed"
+            mkdir -p /tmp/xfsmnt
+            if mount -o loop /tmp/xfs.img /tmp/xfsmnt 2>/tmp/xfs.err; then
+              echo "XFS LOOP MOUNT: OK"
+              dd if=/dev/zero of=/tmp/xfsmnt/base bs=1M count=200 status=none
+              if cp --reflink=always /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/tmp/refl.err; then echo "REFLINK: OK"; else echo "REFLINK: FAILED -> $(cat /tmp/refl.err)"; fi
+              echo "apparent:"; du -sh --apparent-size /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/dev/null
+              echo "actual:"; du -sh /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/dev/null
+              df -h /tmp/xfsmnt
+              umount /tmp/xfsmnt || true
+            else echo "XFS LOOP MOUNT: FAILED -> $(cat /tmp/xfs.err)"; fi
+          else echo "mkfs.xfs MISSING -> trying btrfs";
+            if command -v mkfs.btrfs >/dev/null 2>&1; then mkfs.btrfs -q /tmp/xfs.img 2>&1 | tail -3; mkdir -p /tmp/btr; mount -o loop /tmp/xfs.img /tmp/btr 2>&1 && echo "BTRFS LOOP MOUNT OK" && umount /tmp/btr || echo "BTRFS MOUNT FAILED"; else echo "mkfs.btrfs MISSING too"; fi
+          fi
+          echo "===== TEST 3: fuse-overlayfs (unprivileged COW) ====="
+          if command -v fuse-overlayfs >/dev/null 2>&1; then
+            mkdir -p /tmp/fo/low /tmp/fo/up /tmp/fo/work /tmp/fo/mrg; echo hi > /tmp/fo/low/a
+            if fuse-overlayfs -o lowerdir=/tmp/fo/low,upperdir=/tmp/fo/up,workdir=/tmp/fo/work /tmp/fo/mrg 2>/tmp/fo.err; then
+              echo "FUSE-OVERLAY: OK"; cat /tmp/fo/mrg/a; fusermount -u /tmp/fo/mrg 2>/dev/null || fusermount3 -u /tmp/fo/mrg 2>/dev/null || true
+            else echo "FUSE-OVERLAY: FAILED -> $(cat /tmp/fo.err)"; fi
+          else echo "fuse-overlayfs MISSING"; fi
+          echo "===== done ====="
