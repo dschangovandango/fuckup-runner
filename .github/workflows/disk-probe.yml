@@ -1,8 +1,8 @@
 name: disk-probe
 
-# One-off diagnostic: what COW/mount capability does a GH-hosted container job
-# actually grant (with added caps), so we can give each explorer a real
-# copy-on-write overlay instead of a full cp. Manual dispatch; delete after.
+# One-off diagnostic: validate the reflink-loop COW work dir chain end to end
+# (apt xfsprogs -> sparse XFS reflink image -> loop mount -> cp --reflink COW).
+# Manual dispatch; delete after.
 
 on:
   workflow_dispatch: {}
@@ -12,59 +12,44 @@ permissions:
   packages: read
 
 jobs:
-  caps:
+  reflink:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/dschangovandango/fu-runner:1fccc68af3fc1a2a501da5e0180d3340937a4aa7
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --device /dev/fuse
+      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined
     defaults:
       run:
         shell: bash
     steps:
-      - name: Capability + COW probe
+      - name: reflink-loop chain
         run: |
           set -uo pipefail
-          echo "===== identity / caps ====="
-          id || true
-          grep -E "CapEff|CapBnd" /proc/self/status || true
-          echo "capsh:"; capsh --print 2>/dev/null | grep -i sys_admin || echo "  (capsh unavailable or no sys_admin)"
-          echo "kernel: $(uname -r)"
-          echo "===== tools present ====="
-          for t in mkfs.xfs mkfs.btrfs fuse-overlayfs losetup mount mountpoint capsh; do
-            if command -v "$t" >/dev/null 2>&1; then echo "  $t OK ($(command -v $t))"; else echo "  $t MISSING"; fi
-          done
-          echo "===== TEST 1: native overlayfs mount (overlay-on-overlay) ====="
-          mkdir -p /tmp/ovl/low /tmp/ovl/up /tmp/ovl/work /tmp/ovl/mrg
-          echo base-content > /tmp/ovl/low/a
-          if mount -t overlay overlay -o lowerdir=/tmp/ovl/low,upperdir=/tmp/ovl/up,workdir=/tmp/ovl/work /tmp/ovl/mrg 2>/tmp/ovl.err; then
-            echo "OVERLAY MOUNT: OK"; cat /tmp/ovl/mrg/a; echo written-by-upper > /tmp/ovl/mrg/b; ls /tmp/ovl/up
-            umount /tmp/ovl/mrg || true
-          else echo "OVERLAY MOUNT: FAILED -> $(cat /tmp/ovl.err)"; fi
-          echo "===== TEST 2: loopback sparse image + XFS reflink ====="
-          truncate -s 2G /tmp/xfs.img
-          if command -v mkfs.xfs >/dev/null 2>&1; then
-            mkfs.xfs -m reflink=1 -q /tmp/xfs.img 2>&1 | tail -3 || echo "mkfs.xfs failed"
-            mkdir -p /tmp/xfsmnt
-            if mount -o loop /tmp/xfs.img /tmp/xfsmnt 2>/tmp/xfs.err; then
-              echo "XFS LOOP MOUNT: OK"
-              dd if=/dev/zero of=/tmp/xfsmnt/base bs=1M count=200 status=none
-              if cp --reflink=always /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/tmp/refl.err; then echo "REFLINK: OK"; else echo "REFLINK: FAILED -> $(cat /tmp/refl.err)"; fi
-              echo "apparent:"; du -sh --apparent-size /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/dev/null
-              echo "actual:"; du -sh /tmp/xfsmnt/base /tmp/xfsmnt/clone 2>/dev/null
-              df -h /tmp/xfsmnt
-              umount /tmp/xfsmnt || true
-            else echo "XFS LOOP MOUNT: FAILED -> $(cat /tmp/xfs.err)"; fi
-          else echo "mkfs.xfs MISSING -> trying btrfs";
-            if command -v mkfs.btrfs >/dev/null 2>&1; then mkfs.btrfs -q /tmp/xfs.img 2>&1 | tail -3; mkdir -p /tmp/btr; mount -o loop /tmp/xfs.img /tmp/btr 2>&1 && echo "BTRFS LOOP MOUNT OK" && umount /tmp/btr || echo "BTRFS MOUNT FAILED"; else echo "mkfs.btrfs MISSING too"; fi
-          fi
-          echo "===== TEST 3: fuse-overlayfs (unprivileged COW) ====="
-          if command -v fuse-overlayfs >/dev/null 2>&1; then
-            mkdir -p /tmp/fo/low /tmp/fo/up /tmp/fo/work /tmp/fo/mrg; echo hi > /tmp/fo/low/a
-            if fuse-overlayfs -o lowerdir=/tmp/fo/low,upperdir=/tmp/fo/up,workdir=/tmp/fo/work /tmp/fo/mrg 2>/tmp/fo.err; then
-              echo "FUSE-OVERLAY: OK"; cat /tmp/fo/mrg/a; fusermount -u /tmp/fo/mrg 2>/dev/null || fusermount3 -u /tmp/fo/mrg 2>/dev/null || true
-            else echo "FUSE-OVERLAY: FAILED -> $(cat /tmp/fo.err)"; fi
-          else echo "fuse-overlayfs MISSING"; fi
+          echo "===== base distro ====="
+          cat /etc/os-release 2>/dev/null | grep -E "^ID=|^VERSION_ID=" || true
+          command -v apt-get && echo "apt-get present" || echo "apt-get MISSING"
+          echo "===== install xfsprogs ====="
+          (apt-get update -qq && apt-get install -y -qq xfsprogs) >/tmp/apt.log 2>&1 && echo "APT OK" || { echo "APT FAILED"; tail -5 /tmp/apt.log; }
+          command -v mkfs.xfs && echo "mkfs.xfs PRESENT" || { echo "mkfs.xfs STILL MISSING"; exit 0; }
+          echo "===== create sparse XFS reflink image + loop mount ====="
+          truncate -s 80G /fu.img
+          mkfs.xfs -m reflink=1 -q /fu.img 2>&1 | tail -2 || echo "mkfs failed"
+          mkdir -p /mnt/cow
+          if mount -o loop /fu.img /mnt/cow 2>/tmp/m.err; then echo "LOOP MOUNT OK"; else echo "LOOP MOUNT FAILED -> $(cat /tmp/m.err)"; exit 0; fi
+          mount | grep /mnt/cow || true
+          echo "===== reflink COW test (1 base + 3 clones of 500M) ====="
+          mkdir -p /mnt/cow/base
+          dd if=/dev/urandom of=/mnt/cow/base/big bs=1M count=500 status=none
+          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone1
+          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone2
+          cp -a --reflink=auto /mnt/cow/base /mnt/cow/clone3
+          echo "APPARENT (expect ~2.0G if full copies):"; du -sh --apparent-size /mnt/cow 2>/dev/null
+          echo "ACTUAL   (expect ~0.5G if reflink COW):"; du -sh /mnt/cow 2>/dev/null
+          echo "df:"; df -h /mnt/cow
+          echo "===== write into a clone (COW divergence) ====="
+          dd if=/dev/urandom of=/mnt/cow/clone1/big bs=1M count=100 conv=notrunc status=none
+          echo "ACTUAL after 100M divergent write (expect ~0.6G):"; du -sh /mnt/cow 2>/dev/null
+          umount /mnt/cow || true
           echo "===== done ====="
