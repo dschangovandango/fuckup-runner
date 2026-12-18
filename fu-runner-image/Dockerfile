@@ -33,6 +33,17 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh 
     sh /tmp/rustup.sh -y --default-toolchain stable --profile default && \
     /root/.cargo/bin/rustc --version && /root/.cargo/bin/cargo --version
 
+# Substrate/Rust CCIM syn-harvester, built once and baked in. The guest's
+# deterministic surface harvester (python -m agent.harvest) calls this binary
+# for Rust/Anchor/ICP parts via FUCKUP_HARVESTER_BIN, so no per-run cargo build
+# of the harvester (that would re-invite the ENOSPC we just fixed).
+COPY fu-runner-image/substrate_ccim_harvester /opt/substrate_ccim_harvester
+RUN cd /opt/substrate_ccim_harvester && \
+    /root/.cargo/bin/cargo build --release --locked && \
+    test -x target/release/harvester && \
+    ./target/release/harvester --help >/dev/null 2>&1 || true
+ENV FUCKUP_HARVESTER_BIN=/opt/substrate_ccim_harvester/target/release/harvester
+
 # Foundry (forge, cast, anvil, chisel).
 RUN curl -fsSL https://foundry.paradigm.xyz | bash && \
     /root/.foundry/bin/foundryup && \
