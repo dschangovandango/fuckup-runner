@@ -33,6 +33,14 @@ jobs:
     timeout-minutes: 360
     container:
       image: ${{ inputs.image }}
+      # Bind-mount the runner's large scratch disk (/mnt, tens of GB) into the
+      # container. Without this, every write lands in the container's writable
+      # layer under /var/lib/docker on the small root disk (~14 GB), so large
+      # multi-repo programs (e.g. ICP: ~18 repos, a dozen of them Rust) run out
+      # of space. The job's work dir, cargo home and TMPDIR are pointed at
+      # /mnt in the "Run the job" step below.
+      volumes:
+        - /mnt:/mnt
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -45,6 +53,15 @@ jobs:
       API: ${{ inputs.api_url }}
       JOB_ID: ${{ inputs.job_id }}
     steps:
+      - name: Disk layout and scratch dirs
+        run: |
+          set -euo pipefail
+          echo "=== df -h (before) ==="
+          df -h || true
+          mkdir -p /mnt/fu-work /mnt/.cargo /mnt/tmp
+          echo "=== /mnt free ==="
+          df -h /mnt || true
+
       - name: Exchange OIDC token for the job token
         id: auth
         run: |
@@ -77,11 +94,24 @@ jobs:
           RUNNER_API: ${{ inputs.api_url }}
           RUNNER_JOB_TOKEN: ${{ steps.auth.outputs.token }}
           PYTHONPATH: /opt/fu
+          # Heavy writes (checkouts, each repo's cargo target/, the crate
+          # registry, temp files) go on the large scratch disk (/mnt,
+          # bind-mounted above), not the small container root disk. The repos
+          # live under RUNNER_WORK_DIR, so their in-tree target/ dirs follow.
+          RUNNER_WORK_DIR: /mnt/fu-work
+          CARGO_HOME: /mnt/.cargo
+          TMPDIR: /mnt/tmp
           # RPC and explorer keys may be passed in; provider LLM keys never
           # are (the LLM goes through the host proxy).
           ETHERSCAN_API_KEY: ${{ secrets.ETHERSCAN_API_KEY }}
           ALCHEMY_ETH_MAINNET: ${{ secrets.ALCHEMY_ETH_MAINNET }}
         run: python3 -m agent.bootstrap
+
+      - name: Disk usage after
+        if: always()
+        run: |
+          echo "=== df -h (after) ==="
+          df -h / /mnt || true
 
       - name: Report a failure the guest could not report
         if: failure() && steps.auth.outputs.token != ''
